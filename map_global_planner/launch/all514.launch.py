@@ -1,22 +1,23 @@
 import os
 from launch import LaunchDescription
 from launch_ros.actions import Node
-from launch.actions import IncludeLaunchDescription, DeclareLaunchArgument
+from launch.actions import IncludeLaunchDescription, DeclareLaunchArgument, ExecuteProcess
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
 from ament_index_python.packages import get_package_share_directory
 
+
 def generate_launch_description():
-    # 1. 找到RealSense包的路径
+    # ====================== RealSense 包路径 ======================
     realsense_pkg_share = FindPackageShare('realsense2_camera')
     realsense_launch_path = PathJoinSubstitution(
         [realsense_pkg_share, 'launch', 'rs_launch.py']
     )
-    
+
     # ====================== 包路径 ======================
     local_planner_pkg_path = get_package_share_directory('local_planner')
-    rviz_config_path = os.path.join(local_planner_pkg_path, 'config', 'avoid.rviz')
+    rviz_config_path = os.path.join(local_planner_pkg_path, 'config', 'orfd.rviz')
 
     # ====================== 启动参数 ======================
     rviz_config_arg = DeclareLaunchArgument(
@@ -25,33 +26,44 @@ def generate_launch_description():
         description='RViz config file'
     )
 
-    # ====================== RealSense 相机 ======================
+    # ====================== RealSense ROS2 驱动 ======================
+    # ROS订阅版 realsense_costmap.py 需要订阅 RealSense 发布的图像话题，
+    # 所以这里必须启动 realsense2_camera。
     realsense_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(realsense_launch_path),
         launch_arguments={
-            'pointcloud.enable': 'true',
+            'pointcloud.enable': 'false',
             'align_depth.enable': 'true',
             'depth_module.profile': '640x480x30',
             'rgb_camera.profile': '640x480x30',
 
-            #     # 关闭所有无用流（大幅提升帧率）
-            # 'enable_infra1': 'false',
-            # 'enable_infra2': 'false',
-            # 'enable_infra': 'false',
+            # 'spatial_filter.enable': 'true',
+            # 'temporal_filter.enable': 'true',
+            # 'hole_filling_filter.enable': 'true',
 
-            # 'decimation_filter.enable': 'false',
-            # 'spatial_filter.enable': 'false',
-            # 'temporal_filter.enable': 'false',
-            # 'hole_filling_filter.enable': 'false',
-            # 'disparity_filter.enable': 'false',
-            # 'colorizer.enable': 'false',
-
-
-            # 'accelerate_gpu_with_glsl': 'true',
+            # 'rgb_camera.enable_auto_exposure': 'false',
+            # 'rgb_camera.exposure': '300',
+            # 'rgb_camera.enable_auto_white_balance': 'false',
+            # 'rgb_camera.white_balance': '4600',
+            # 'depth_module.visual_preset': '3',
         }.items()
+    )
+    # ====================== 静态TF: base_link -> camera_link ======================
+    base_to_camera_tf_node = Node(
+        package='tf2_ros',
+        executable='static_transform_publisher',
+        name='base_to_camera_link_tf',
+        arguments=[
+            '0.30', '0', '0.675',
+            '0', '0.1974', '0',
+            'base_link',
+            'camera_link'
+        ],
+        output='screen'
     )
 
     # ====================== GPS 驱动节点 ======================
+    # 按你的要求：gps_publish 保持注释，不动。
     # gps_publish_node = Node(
     #     package='map_global_planner',
     #     executable='gps_publish',
@@ -68,29 +80,40 @@ def generate_launch_description():
         output='screen'
     )
 
-    # ====================== 节点 1/3: 感知层 (costmap) ======================
-    # 功能：点云 -> 地面分割 -> 聚类 -> 代价地图
-    costmap_node = Node(
-        package='local_planner',
-        executable='costmap',      # 对应新的节点名
-        name='costmap',
+    # ====================== ORFD ROS订阅版代价地图节点 ======================
+    # 它订阅 RealSense ROS 图像话题，并发布：
+    #   /orfd/overlay_image
+    #   /orfd/prob_map
+    #   /costmap
+    orfd_costmap_node = ExecuteProcess(
+        cmd=[
+            'bash',
+            '-lc',
+            (
+                'cd /home/ubuntu/lhdros2_ws/src/Off-Road-Freespace-Detection-main && '
+                '/home/ubuntu/miniconda3/envs/orfd_py310_run/bin/python '
+                'realsense_costmap.py'
+            )
+        ],
         output='screen',
+        emulate_tty=True,
+        additional_env={
+            'PYTHONUNBUFFERED': '1'
+        }
     )
 
-    # ====================== 节点 2/3: 规划层 (local_planner) ======================
-    # 功能：全局航点 + 代价地图 -> APF -> 局部路径
+    # ====================== 规划层 local_planner ======================
     local_planner_node = Node(
         package='local_planner',
-        executable='local_planner', # 对应新的节点名
+        executable='local_planner',
         name='local_planner',
         output='screen',
     )
 
-    # ====================== 节点 3/3: 控制层 (control) ======================
-    # 功能：局部路径 -> PID/MPC -> 控制指令
+    # ====================== 控制层 control ======================
     control_node = Node(
         package='local_planner',
-        executable='control',       # 对应新的节点名
+        executable='control',
         name='control',
         output='screen'
     )
@@ -103,8 +126,8 @@ def generate_launch_description():
         output='screen',
         parameters=[{'port': '/dev/ttyCAN'}]
     )
-    
-    # ====================== 启动 RViz2 ====================== 
+
+    # ====================== 启动 RViz2 ======================
     rviz_node = Node(
         package='rviz2',
         executable='rviz2',
@@ -113,21 +136,28 @@ def generate_launch_description():
         arguments=['-d', LaunchConfiguration('rviz_config')]
     )
 
-    # ---------------- 组合所有动作 ----------------
     return LaunchDescription([
-        realsense_launch,
-        # gps_publish_node,
         rviz_config_arg,
+
+        # 启动 RealSense ROS2 驱动
+        realsense_launch,
+
+        # TF
+        base_to_camera_tf_node,
+
+        # GPS + 全局规划
+        # gps_publish_node,
         path_planner_node,
-        
-        # 三层架构
-        costmap_node,
+
+        orfd_costmap_node,
+
+        # 局部规划 + 控制
         local_planner_node,
         control_node,
-        
+
         # 硬件接口
         bridge_node,
-        
+
         # 可视化
         rviz_node
     ])

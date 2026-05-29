@@ -24,17 +24,26 @@ class APFLocalPlanner(Node):
         # ================== 参数 ==================
         self.declare_parameter('distance_threshold', 0.8)  # 到达阈值 
         self.declare_parameter('attractive_gain', 15.0)     # 引力增益
-        self.declare_parameter('repulsive_gain', 5.0)   # 斥力增益5
+        self.declare_parameter('repulsive_gain', 5.0)       # 斥力增益5
         self.declare_parameter('repulsive_radius', 3.0)    # 斥力作用半径
         self.declare_parameter('step_size', 0.1)           # 路径点步长
         self.declare_parameter('max_path_length', 2.0)     # 局部路径最大长度
 
+        self.declare_parameter('apf_lookahead_dist', 4.0)   # APF 引力目标前视距离
+        self.declare_parameter('global_interp_resolution', 0.5)
+
         # ================== 状态变量 ==================
-        self.original_waypoints = []
+        # 原始 A* 路径点：用于判断是否到达原始航点
+        self.raw_waypoints = []
+
+        # 插值后的路径点：用于 APF 前视目标选择
+        self.interp_waypoints = []
+
         self.path_origin = None
-        self.target_idx = 0
-        self.distance_threshold = 2.0
-        
+
+        # 当前原始航点索引
+        self.raw_target_idx = 0
+
         self.current_xy = None
         self.current_heading = 0.0
         self.finished = False
@@ -73,18 +82,40 @@ class APFLocalPlanner(Node):
     def path_callback(self, msg: GeoPath):
         if not msg.poses:
             return
+
         first = msg.poses[0].pose.position
         self.path_origin = (first.latitude, first.longitude)
+
+        # 1. 先把收到的经纬度路径转换成局部 xy 路径
         raw_xy = []
         for pose in msg.poses:
             lat = pose.pose.position.latitude
             lon = pose.pose.position.longitude
-            x, y = self._latlon_to_xy(lat, lon, self.path_origin[0], self.path_origin[1])
+            x, y = self._latlon_to_xy(
+                lat,
+                lon,
+                self.path_origin[0],
+                self.path_origin[1]
+            )
             raw_xy.append((x, y))
-        self.original_waypoints = raw_xy
-        self.target_idx = 1 if len(raw_xy) > 1 else 0
+
+        # 2. 对全局路径进行插值加密
+        interp_resolution = self.get_parameter('global_interp_resolution').value
+        interp_xy = self._interpolate_xy_path(raw_xy, interp_resolution)
+
+        # 3. 原始点用于到达判断，插值点用于 APF 前视目标
+        self.raw_waypoints = raw_xy
+        self.interp_waypoints = interp_xy
+
+        # 4. 原始航点索引从 1 开始，避免第 0 个点通常就是起点
+        self.raw_target_idx = 1 if len(self.raw_waypoints) > 1 else 0
         self.finished = False
-        self.get_logger().info(f"Received global path: {len(self.original_waypoints)} points")
+
+        self.get_logger().info(
+            f"Received global path: raw={len(self.raw_waypoints)} points, "
+            f"interpolated={len(self.interp_waypoints)} points, "
+            f"resolution={interp_resolution:.2f} m"
+        )
 
     def fix_callback(self, msg: NavSatFix):
         if self.path_origin is None:
@@ -112,16 +143,25 @@ class APFLocalPlanner(Node):
         has_goal = (self.path_origin is not None and
                     self.current_xy is not None and
                     not self.finished and
-                    self.target_idx < len(self.original_waypoints))
+                    self.raw_target_idx < len(self.raw_waypoints) and
+                    len(self.interp_waypoints) > 0)
 
         if has_goal:
             # ---------------- 正常模式：有目标点 ----------------
-            target_x_global, target_y_global = self.original_waypoints[self.target_idx]
-            dx = target_x_global - self.current_xy[0]
-            dy = target_y_global - self.current_xy[1]
-            dist = math.hypot(dx, dy)
+            # 1. 当前原始航点：只用于判断是否到达
+            wp_x, wp_y = self.raw_waypoints[self.raw_target_idx]
+            dx_wp = wp_x - self.current_xy[0]
+            dy_wp = wp_y - self.current_xy[1]
+            dist = math.hypot(dx_wp, dy_wp)
 
-            is_final_goal = self.target_idx == len(self.original_waypoints) - 1
+            # 2. APF 规划目标：使用插值后的前方目标点
+            lookahead_target = self._get_lookahead_global_target()
+            if lookahead_target is None:
+                return
+
+            target_x_global, target_y_global = lookahead_target
+
+            is_final_goal = self.raw_target_idx == len(self.raw_waypoints) - 1
 
             if is_final_goal:
                 threshold = 0.3
@@ -130,12 +170,15 @@ class APFLocalPlanner(Node):
 
             if dist < threshold:
                 reached = Int32()
-                reached.data = self.target_idx
+                reached.data = self.raw_target_idx
                 self.pub_reached.publish(reached)
-                self.target_idx += 1
-                if self.target_idx >= len(self.original_waypoints):
+
+                self.raw_target_idx += 1
+
+                if self.raw_target_idx >= len(self.raw_waypoints):
                     self.finished = True
                     self._publish_empty_path(cm.header)
+
                 return
 
             # 转换到车体坐标系
@@ -168,13 +211,94 @@ class APFLocalPlanner(Node):
                 cx, cy = 0.0, 0.0
                 next_x, next_y = fx, fy
 
-
                 dx = next_x - cx
                 dy = next_y - cy
                 total_force = math.hypot(dx, dy)
                 force_angle = math.atan2(dy, dx)  # 合力方向（弧度）
                 
                 self.get_logger().warn(f"[DEBUG FORCE] 合力方向(rad): {force_angle:.3f}")
+
+    def _interpolate_xy_path(self, raw_xy, resolution):
+        """
+        对收到的全局路径 xy 点进行线性插值加密。
+        raw_xy: [(x, y), ...]，单位 m
+        resolution: 插值间距，单位 m
+        返回: 插值后的路径点 [(x, y), ...]
+        """
+        if not raw_xy:
+            return []
+
+        if len(raw_xy) == 1:
+            return raw_xy
+
+        interp_path = [raw_xy[0]]
+
+        for i in range(len(raw_xy) - 1):
+            x1, y1 = raw_xy[i]
+            x2, y2 = raw_xy[i + 1]
+
+            dx = x2 - x1
+            dy = y2 - y1
+            seg_len = math.hypot(dx, dy)
+
+            if seg_len < 1e-6:
+                continue
+
+            # 当前线段中间需要插入多少个点
+            num_steps = int(seg_len / resolution)
+
+            for k in range(1, num_steps + 1):
+                ratio = (k * resolution) / seg_len
+
+                # 防止超过线段终点
+                if ratio >= 1.0:
+                    break
+
+                x = x1 + ratio * dx
+                y = y1 + ratio * dy
+                interp_path.append((x, y))
+
+            # 每条线段的终点也加入
+            interp_path.append((x2, y2))
+
+        return interp_path
+
+    def _get_lookahead_global_target(self):
+        """
+        从插值后的路径点中选择 APF 引力目标。
+        先找距离车辆最近的插值点，再从最近点往后找距离车辆 >= apf_lookahead_dist 的点。
+        注意：这里只用于 APF 目标选择，不用于判断原始航点是否到达。
+        """
+        lookahead_dist = self.get_parameter('apf_lookahead_dist').value
+
+        if self.current_xy is None or not self.interp_waypoints:
+            return None
+
+        cx, cy = self.current_xy
+
+        # 1. 找离当前车辆最近的插值点
+        nearest_idx = 0
+        nearest_dist = float('inf')
+
+        for i, (wx, wy) in enumerate(self.interp_waypoints):
+            dist = math.hypot(wx - cx, wy - cy)
+            if dist < nearest_dist:
+                nearest_dist = dist
+                nearest_idx = i
+
+        # 2. 从最近点往后找 lookahead 目标点
+        target_idx = nearest_idx
+        for i in range(nearest_idx, len(self.interp_waypoints)):
+            wx, wy = self.interp_waypoints[i]
+            dist = math.hypot(wx - cx, wy - cy)
+
+            if dist >= lookahead_dist:
+                target_idx = i
+                break
+            else:
+                target_idx = i
+
+        return self.interp_waypoints[target_idx]
 
     # ================== 坐标转换 ==================
     def _global_to_base_link(self, tgt_x, tgt_y, curr_x, curr_y, heading_deg):

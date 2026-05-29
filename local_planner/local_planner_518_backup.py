@@ -22,9 +22,9 @@ class APFLocalPlanner(Node):
         super().__init__('apf_local_planner')
 
         # ================== 参数 ==================
-        self.declare_parameter('distance_threshold', 2.0)  # 到达阈值
+        self.declare_parameter('distance_threshold', 1.0)  # 到达阈值 
         self.declare_parameter('attractive_gain', 15.0)     # 引力增益
-        self.declare_parameter('repulsive_gain', 5.0)   # 斥力增益
+        self.declare_parameter('repulsive_gain', 5.0)   # 斥力增益5
         self.declare_parameter('repulsive_radius', 3.0)    # 斥力作用半径
         self.declare_parameter('step_size', 0.1)           # 路径点步长
         self.declare_parameter('max_path_length', 2.0)     # 局部路径最大长度
@@ -92,6 +92,12 @@ class APFLocalPlanner(Node):
         lat, lon = msg.latitude, msg.longitude
         self.current_xy = self._latlon_to_xy(lat, lon, self.path_origin[0], self.path_origin[1])
 
+    def _publish_empty_path(self, header):
+        path_msg = Path()
+        path_msg.header = header
+        path_msg.header.frame_id = "base_link"
+        self.pub_path.publish(path_msg)
+
     # ================== 核心规划循环 ==================
     def planning_loop(self):
         cm = None
@@ -115,13 +121,21 @@ class APFLocalPlanner(Node):
             dy = target_y_global - self.current_xy[1]
             dist = math.hypot(dx, dy)
 
-            if dist < self.get_parameter('distance_threshold').value:
+            is_final_goal = self.target_idx == len(self.original_waypoints) - 1
+
+            if is_final_goal:
+                threshold = 0.3
+            else:
+                threshold = self.get_parameter('distance_threshold').value
+
+            if dist < threshold:
                 reached = Int32()
                 reached.data = self.target_idx
                 self.pub_reached.publish(reached)
                 self.target_idx += 1
                 if self.target_idx >= len(self.original_waypoints):
                     self.finished = True
+                    self._publish_empty_path(cm.header)
                 return
 
             # 转换到车体坐标系

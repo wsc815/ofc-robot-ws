@@ -33,20 +33,24 @@ class PureTrackingController(Node):
         self.curvature_gain = 0.6       # 曲率速度增益 (核心参数：0.5~1.5)  
                                          # 越大 -> 转弯越快；越小 -> 转弯越稳
         self.min_speed = 0.2             # 最小速度 (m/s)
-        self.lookahead_base = 0.5        # 最小前视距离 (m)
+        self.lookahead_base = 0.5        # 基础前视距离 (m)
         self.lookahead_ratio = 0.8       # 前视距离与速度的比例系数
 
         self.filtered_kappa = 0.0
         self.kappa_alpha = 0.2
+        self.short_path_speed = 0.45     # 短路径通过速度
                 
         # ================== 加速度限制参数 ==================
         self.max_accel = 0.5              # 最大加速度 (m/s²)
         self.max_decel = 0.3              # 最大减速度 (m/s²)
         self.last_linear_cmd = 0.0        # 上一次的线速度指令
 
+        self.lookahead_min = 0.8         # 最小前视距离 (m)，越大越稳，转弯越钝
+        self.lookahead_max = 1.8         # 最大前视距离 (m)，越大越平滑，响应越慢
+
         # ================== 控制器初始化 ==================
-        self.declare_parameter('mode', 'PID')
-        #self.declare_parameter('mode', 'PURE')
+        #self.declare_parameter('mode', 'PID')
+        self.declare_parameter('mode', 'PURE')
         #self.declare_parameter('mode', 'STANLEY')
         #self.declare_parameter('mode', 'MPC')
         self.mode = self.get_parameter('mode').value.upper()
@@ -77,8 +81,8 @@ class PureTrackingController(Node):
         elif self.mode == 'PURE':
             self.pure_pursuit = PurePursuitController(
                 max_angular_speed=0.4,
-                min_lookahead_dist=0.6,
-                omega_alpha=0.3
+                min_lookahead_dist=0.25,
+                omega_alpha=0.45   #滤波
             )
 
         elif self.mode == 'STANLEY':
@@ -94,10 +98,10 @@ class PureTrackingController(Node):
 
         elif self.mode == 'MPC':
             self.controller = MPCController(
-                dt=0.1, N=15, max_v=1.2, max_omega=0.4, ref_v=0.8,
+                dt=0.1, N=20, max_v=1.2, max_omega=0.4, ref_v=1.0,
                 Q_pos=5.0, Q_theta=3.0, Q_v=50.0,
                 R_a=0.01, R_omega=10.0,
-                max_accel=0.5, max_decel=-0.3
+                max_accel=1.2, max_decel=-0.3
             )
         else:
             self.steering_pid = PIDController(max_angular_speed=0.4, k_heading=1.2)
@@ -253,13 +257,6 @@ class PureTrackingController(Node):
     #================== PID 控制  ==================
     def _run_pid(self):
         # 车体坐标系：车永远在 (0,0)
-        curr_x, curr_y = 0.0, 0.0
-
-        # ================== 安全检查 ==================
-        # 计算曲率需要前视点前后各有一个点，所以至少需要 5 个点
-        # if len(self.current_path_xy) < 7:
-        #     self.stop_robot()
-        #     return
 
         n = len(self.current_path_xy)
 
@@ -273,7 +270,7 @@ class PureTrackingController(Node):
         tgt_x, tgt_y = self.current_path_xy[lookahead_idx]
 
         # ================== 基于曲率计算目标速度 ==================
-        # 取前视点前后各一个点
+        # 取前视点前后各2个点
         if n >= 9 and lookahead_idx >= 2 and lookahead_idx + 2 < n:
             p0 = self.current_path_xy[lookahead_idx - 2]
             p1 = self.current_path_xy[lookahead_idx]
@@ -318,10 +315,10 @@ class PureTrackingController(Node):
         # ================== 发布控制指令 ==================
         self._publish_cmd(linear, angular)
 
-    #     # ================== 调试日志 ==================
-    #     # self.get_logger().info(
-    #     #     f"[曲率规划] 曲率: {kappa:.3f}, 目标速度: {target_speed:.2f}, 当前速度: {self.v_ego_forward:.2f}"
-    #     # )
+        # ================== 调试日志 ==================
+        # self.get_logger().info(
+        #     f"[曲率规划] 曲率: {kappa:.3f}, 目标速度: {target_speed:.2f}, 当前速度: {self.v_ego_forward:.2f}"
+        # )
 
     # ================== Pure Pursuit 控制 ==================
     def _run_pure_pursuit(self):
@@ -343,7 +340,10 @@ class PureTrackingController(Node):
             return
 
         lookahead_dist = self.lookahead_base + self.lookahead_ratio * abs(self.v_ego_forward)
-        lookahead_dist = max(0.6, min(lookahead_dist, 1.2))
+        lookahead_dist = max(
+            self.lookahead_min,
+            min(lookahead_dist, self.lookahead_max)
+        )
 
         lookahead_idx, tgt_x, tgt_y = self._find_lookahead_point(
             self.current_path_xy,
@@ -371,7 +371,7 @@ class PureTrackingController(Node):
             )
 
         else:
-            target_speed = self.min_speed
+            target_speed = self.short_path_speed
             self.filtered_kappa = 0.0
 
         linear = self._limit_accel(target_speed)
@@ -384,7 +384,7 @@ class PureTrackingController(Node):
 
         self._publish_cmd(linear, angular)
 
-        # ================== 调试日志，可选 ==================
+        # ================== 调试日志 ==================
         # Ld = math.hypot(tgt_x, tgt_y)
         # self.get_logger().info(
         #     f"[PURE] idx={lookahead_idx}, "
@@ -461,7 +461,7 @@ class PureTrackingController(Node):
         # ================== 发布控制指令 ==================
         self._publish_cmd(linear, angular)
 
-        # ================== 调试日志，可选 ==================
+        # ================== 调试日志 ==================
         # tgt_x, tgt_y = self.current_path_xy[target_idx]
         # self.get_logger().info(
         #     f"[STANLEY] idx={target_idx}, "
@@ -495,8 +495,6 @@ class PureTrackingController(Node):
     def stop_robot(self):
         self.last_linear_cmd = 0.0
         self.filtered_kappa = 0.0
-        if hasattr(self, "last_angular_cmd"):
-            self.last_angular_cmd = 0.0
         if hasattr(self, "pure_pursuit"):
             self.pure_pursuit.reset()
         if hasattr(self, "stanley"):
